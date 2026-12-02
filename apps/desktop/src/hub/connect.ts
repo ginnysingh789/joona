@@ -34,9 +34,19 @@ async function listen() {
     events.modelsChanged.listen(() => void useModels.getState().refresh()),
     events.aiChanged.listen(() => void useAi.getState().refresh()),
     events.updateChanged.listen((e) => useUpdates.getState().receive(e.payload)),
+    events.barStateChanged.listen((e) => useHub.setState({ barState: e.payload })),
+    events.meetingTranscriptReady.listen((e) => useHub.setState({ lastMeeting: e.payload })),
   ]);
-  const [settings, info] = await Promise.all([commands.getSettings(), commands.appInfo()]);
-  useHub.setState((s) => ({ settings: sawSettings ? s.settings : settings, info }));
+  const [settings, info, snapshot] = await Promise.all([
+    commands.getSettings(),
+    commands.appInfo(),
+    commands.barSnapshot(),
+  ]);
+  useHub.setState((s) => ({
+    settings: sawSettings ? s.settings : settings,
+    info,
+    barState: snapshot.state,
+  }));
   applyMica(info.mica);
   void useHistory.getState().reload();
   void useModels.getState().refresh();

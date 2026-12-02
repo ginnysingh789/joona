@@ -212,6 +212,7 @@ pub enum Mode {
     Dictate,
     Command,
     Alternate,
+    Meeting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -656,6 +657,7 @@ fn rank(mode: Mode) -> u8 {
         Mode::Dictate => 0,
         Mode::Alternate => 1,
         Mode::Command => 2,
+        Mode::Meeting => 3,
     }
 }
 

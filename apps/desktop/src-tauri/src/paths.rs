@@ -80,3 +80,23 @@ pub fn database_file() -> PathBuf {
 pub fn recordings_dir() -> PathBuf {
     local_dir().join("recordings")
 }
+
+/// Meeting transcripts saved as `.txt` files (`Documents\Joona Meetings` on Windows).
+pub fn meetings_dir() -> PathBuf {
+    if let Some(home) = home_override() {
+        return home.join("meetings");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile).join("Documents").join("Joona Meetings");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Documents").join("Joona Meetings");
+        }
+    }
+    local_dir().join("meetings")
+}

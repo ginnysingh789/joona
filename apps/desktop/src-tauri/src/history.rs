@@ -24,6 +24,8 @@ pub enum Delivery {
     Typed,
     /// Left on the clipboard for the user to paste.
     Copied,
+    /// Saved to a local transcript file (meetings).
+    Saved,
     Failed,
 }
 
@@ -33,6 +35,7 @@ impl Delivery {
             Delivery::Pasted => "pasted",
             Delivery::Typed => "typed",
             Delivery::Copied => "copied",
+            Delivery::Saved => "saved",
             Delivery::Failed => "failed",
         }
     }
@@ -42,6 +45,7 @@ impl Delivery {
             "pasted" => Delivery::Pasted,
             "typed" => Delivery::Typed,
             "copied" => Delivery::Copied,
+            "saved" => Delivery::Saved,
             _ => Delivery::Failed,
         }
     }
@@ -52,6 +56,7 @@ fn mode_str(mode: Mode) -> &'static str {
         Mode::Dictate => "dictate",
         Mode::Alternate => "alternate",
         Mode::Command => "command",
+        Mode::Meeting => "meeting",
     }
 }
 
@@ -59,6 +64,7 @@ fn parse_mode(s: &str) -> Mode {
     match s {
         "alternate" => Mode::Alternate,
         "command" => Mode::Command,
+        "meeting" => Mode::Meeting,
         _ => Mode::Dictate,
     }
 }

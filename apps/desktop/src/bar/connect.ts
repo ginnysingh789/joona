@@ -51,6 +51,8 @@ async function listen() {
 export const bar = {
   start: () => call(() => commands.barStart()),
   stop: () => call(() => commands.barStop()),
+  startMeeting: () => call(() => commands.meetingStart()),
+  stopMeeting: () => call(() => commands.meetingStop()),
   cancel: () => call(() => commands.barCancel()),
   snooze: (snooze: boolean) => {
     useBar.setState({ snoozed: snooze });

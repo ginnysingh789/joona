@@ -23,6 +23,7 @@ pub struct Recording {
     samples: Vec<f32>,
     streamed: usize,
     peak: f32,
+    max_samples: usize,
 }
 
 impl Default for Recording {
@@ -33,21 +34,33 @@ impl Default for Recording {
 
 impl Recording {
     pub fn new() -> Self {
+        Self::with_limit(MAX_SAMPLES)
+    }
+
+    /// Unlimited recording for long meeting sessions (no 20-minute cap).
+    pub fn new_unlimited() -> Self {
+        Self::with_limit(usize::MAX)
+    }
+
+    fn with_limit(max_samples: usize) -> Self {
         Self {
             samples: Vec::with_capacity(SAMPLE_RATE as usize * 30),
             streamed: 0,
             peak: 0.0,
+            max_samples,
         }
     }
 
     pub fn push(&mut self, audio: &[f32]) -> Limit {
         let before = self.duration_ms();
-        let room = MAX_SAMPLES.saturating_sub(self.samples.len());
+        let room = self.max_samples.saturating_sub(self.samples.len());
         let kept = &audio[..audio.len().min(room)];
         self.peak = kept.iter().fold(self.peak, |m, s| m.max(s.abs()));
         self.samples.extend_from_slice(kept);
         let after = self.duration_ms();
-        if self.samples.len() >= MAX_SAMPLES {
+        if self.max_samples == usize::MAX {
+            Limit::None
+        } else if self.samples.len() >= self.max_samples {
             Limit::Reached
         } else if before < WARN_RECORDING_MS && after >= WARN_RECORDING_MS {
             Limit::Warn

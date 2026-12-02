@@ -167,7 +167,11 @@ function HandsFree({ listening }: { listening: Listening }) {
       <RouteTags listening={listening} />
       <MicBars />
       <Timer endingSoon={listening.endingSoon} />
-      <RoundButton label="Stop and insert" tone="stop" onClick={() => void bar.stop()}>
+      <RoundButton
+        label={listening.mode === "meeting" ? "Stop meeting" : "Stop and insert"}
+        tone="stop"
+        onClick={() => void bar.stop()}
+      >
         <Square className="size-2.5 fill-current" strokeWidth={0} />
       </RoundButton>
     </div>
@@ -184,6 +188,11 @@ function RouteTags({ listening }: { listening: Listening }) {
         <span className="flex items-center gap-1 text-[11px] font-semibold text-accent">
           <Sparkles className="size-3" strokeWidth={2.5} />
           Command
+        </span>
+      ) : mode === "meeting" ? (
+        <span className="flex items-center gap-1 text-[11px] font-semibold text-accent">
+          <Mic className="size-3" strokeWidth={2.5} />
+          Meeting
         </span>
       ) : (
         route.crossLanguage && <span className="text-[11px] font-semibold tracking-wide text-white/65">{route.text}</span>

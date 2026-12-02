@@ -452,7 +452,7 @@ fn plan(settings: &Settings, mode: Mode) -> Plan {
             .alternate
             .clone()
             .or_else(|| languages.output.clone()),
-        Mode::Command => None,
+        Mode::Command | Mode::Meeting => None,
     }
     .filter(|out| spoken.len() != 1 || spoken[0] != *out);
     Plan {
@@ -560,6 +560,9 @@ fn pick_model<'a>(
 fn label_text(mode: Mode, sources: &[String], output: Option<&str>) -> String {
     if mode == Mode::Command {
         return "Command".into();
+    }
+    if mode == Mode::Meeting {
+        return "Meeting".into();
     }
     let from = match sources {
         [only] => only.to_uppercase(),

@@ -15,6 +15,10 @@ export const commands = {
 	barCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("bar_cancel", undefined, options),
 	/**  "Hide for 1 hour" from the bar's menu. `false` shows it again. */
 	barSnooze: (snooze: boolean, options?: InvokeOptions) => __TAURI_INVOKE<void>("bar_snooze", { snooze }, options),
+	meetingStart: (options?: InvokeOptions) => __TAURI_INVOKE<void>("meeting_start", undefined, options),
+	meetingStop: (options?: InvokeOptions) => __TAURI_INVOKE<void>("meeting_stop", undefined, options),
+	openMeetingsFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_meetings_folder", undefined, options),
+	openMeetingFile: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_meeting_file", { path }, options),
 	toastAction: (toast: number, action: ToastAction, options?: InvokeOptions) => __TAURI_INVOKE<void>("toast_action", { toast, action }, options),
 	openHub: (page: string | null, options?: InvokeOptions) => __TAURI_INVOKE<void>("open_hub", { page }, options),
 	/**  Picks the spoken language from the bar or tray. `None` detects it. */
@@ -143,6 +147,7 @@ export const events = {
 	barResting: makeEvent<BarResting, BarResting>("bar-resting"),
 	barStateChanged: makeEvent<BarStateChanged_Serialize, BarStateChanged_Deserialize>("bar-state-changed"),
 	historyAdded: makeEvent<HistoryAdded_Serialize, HistoryAdded_Deserialize>("history-added"),
+	meetingTranscriptReady: makeEvent<MeetingTranscript, MeetingTranscript>("meeting-transcript-ready"),
 	historyChanged: makeEvent<HistoryChanged, HistoryChanged>("history-changed"),
 	hubNavigate: makeEvent<HubNavigate, HubNavigate>("hub-navigate"),
 	micLevel: makeEvent<MicLevel, MicLevel>("mic-level"),
@@ -464,7 +469,9 @@ export type DayActivity = {
 
 export type Delivery = "pasted" | "typed" | 
 /**  Left on the clipboard for the user to paste. */
-"copied" | "failed";
+"copied" |
+/**  Saved to a local transcript file (meetings). */
+"saved" | "failed";
 
 export type DictionaryEntry = DictionaryEntry_Serialize | DictionaryEntry_Deserialize;
 
@@ -939,7 +946,14 @@ export type MicLevel = number | null;
 /**  Microphone level from the test in Settings, from 0 to 1. */
 export type MicTestLevel = number | null;
 
-export type Mode = "dictate" | "command" | "alternate";
+export type MeetingTranscript = {
+	path: string,
+	text: string,
+	createdAt: number,
+	durationMs: number,
+};
+
+export type Mode = "dictate" | "command" | "alternate" | "meeting";
 
 export type ModelCard = {
 	id: string,

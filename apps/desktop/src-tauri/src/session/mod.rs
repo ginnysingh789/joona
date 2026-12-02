@@ -27,7 +27,8 @@ use tauri::async_runtime;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 pub use self::ui::{
-    BarState, Done, Listening, Processing, Toast, ToastAction, ToastButton, Tone, Ui,
+    BarState, Done, Listening, MeetingTranscript, Processing, Toast, ToastAction, ToastButton,
+    Tone, Ui,
 };
 use crate::ai::{self, Ask};
 use crate::audio::{
@@ -70,6 +71,10 @@ pub enum Command {
     Gesture(Action),
     /// A click on the bar, or "Start hands-free" in the tray.
     StartHandsFree,
+    /// Manual start of a meeting recording (mic + system loopback).
+    StartMeeting,
+    /// Manual stop of an active meeting recording.
+    StopMeeting,
     /// The bar's stop button.
     Stop,
     /// The bar's cancel button.
@@ -110,6 +115,17 @@ pub enum Command {
     Transcribed {
         id: u64,
         result: Result<TranscribeResult, EngineError>,
+    },
+    MeetingLoopbackTranscribed {
+        id: u64,
+        result: Result<TranscribeResult, EngineError>,
+    },
+    MeetingSaved {
+        id: u64,
+        path: String,
+        text: String,
+        duration_ms: u32,
+        error: Option<String>,
     },
     CloudHeard {
         id: u64,
@@ -204,6 +220,8 @@ pub fn spawn(state: Arc<AppState>, rx: UnboundedReceiver<Command>) {
 /// The audio of one dictation, shared with the capture thread.
 struct Tap {
     recording: Recording,
+    /// System loopback audio for meeting mode, aligned with `recording`.
+    loopback: Recording,
     engine: Engine,
     /// Bumped whenever the engine session is replaced, so a late answer from
     /// an earlier `open` is ignored.
@@ -222,6 +240,16 @@ impl Tap {
     fn new(recording: Recording, engine: Engine) -> Arc<Mutex<Tap>> {
         Arc::new(Mutex::new(Tap {
             recording,
+            loopback: Recording::new(),
+            engine,
+            generation: 0,
+        }))
+    }
+
+    fn new_meeting(engine: Engine) -> Arc<Mutex<Tap>> {
+        Arc::new(Mutex::new(Tap {
+            recording: Recording::new_unlimited(),
+            loopback: Recording::new_unlimited(),
             engine,
             generation: 0,
         }))
@@ -271,6 +299,11 @@ impl AudioSink for Sink {
             self.last_limit = limit;
             self.session.send(Command::Limit { id: self.id, limit });
         }
+    }
+
+    fn on_loopback(&mut self, samples: &[f32]) {
+        let mut tap = lock(&self.tap);
+        tap.loopback.push(samples);
     }
 
     fn on_level(&mut self, level: f32) {
@@ -324,6 +357,8 @@ struct Dictation {
     /// What the model here heard while a cloud service is asked, to fall
     /// back on.
     local: Option<TranscribeResult>,
+    /// Mic track result held while the meeting loopback track is transcribed.
+    mic_result: Option<TranscribeResult>,
     /// The cloud service failed and the model here took over.
     fell_back: bool,
     /// Words the text pipeline changed.
@@ -355,6 +390,7 @@ impl Dictation {
             text: String::new(),
             heard: None,
             local: None,
+            mic_result: None,
             fell_back: false,
             fixes: 0,
             category: None,
@@ -522,6 +558,8 @@ impl Controller {
         match command {
             Command::Gesture(action) => self.gesture(action),
             Command::StartHandsFree => self.start(Mode::Dictate, true),
+            Command::StartMeeting => self.start_meeting(),
+            Command::StopMeeting => self.stop_meeting(),
             Command::Stop => self.stop(),
             Command::Cancel => self.cancel(CancelReason::Escape),
             Command::ToastAction { toast, action } => self.toast_action(toast, action),
@@ -546,6 +584,16 @@ impl Controller {
                 result,
             } => self.engine_opened(id, generation, result),
             Command::Transcribed { id, result } => self.transcribed(id, result),
+            Command::MeetingLoopbackTranscribed { id, result } => {
+                self.meeting_loopback_transcribed(id, result)
+            }
+            Command::MeetingSaved {
+                id,
+                path,
+                text,
+                duration_ms,
+                error,
+            } => self.meeting_saved(id, path, text, duration_ms, error),
             Command::CloudHeard { id, result } => self.cloud_heard(id, result),
             Command::SelectionRead { id, text } => self.selection_read(id, text),
             Command::Commanded { id, result } => self.commanded(id, result),
@@ -596,6 +644,27 @@ impl Controller {
             }
             return;
         }
+        self.start_inner(mode, from_bar, false);
+    }
+
+    fn start_meeting(&mut self) {
+        if self.current.is_some() {
+            return;
+        }
+        self.start_inner(Mode::Meeting, true, true);
+    }
+
+    fn stop_meeting(&mut self) {
+        if self
+            .current
+            .and_then(|id| self.dictations.get(&id))
+            .is_some_and(|d| d.mode == Mode::Meeting)
+        {
+            self.stop();
+        }
+    }
+
+    fn start_inner(&mut self, mode: Mode, from_bar: bool, loopback: bool) {
         let settings = self.state.settings.get();
         let route = match router::route(&settings, mode, &self.state.library) {
             Ok(route) => route,
@@ -620,13 +689,19 @@ impl Controller {
             Some(_) => Engine::Opening,
             None => Engine::Closed,
         };
-        let tap = Tap::new(Recording::new(), engine);
+        let tap = if mode == Mode::Meeting {
+            Tap::new_meeting(engine)
+        } else {
+            Tap::new(Recording::new(), engine)
+        };
         crate::audio::ensure_mic_access();
-        self.open_mic(id, &tap, settings.general.microphone.clone());
+        self.open_mic(id, &tap, settings.general.microphone.clone(), loopback);
         if let Some(local) = &listener {
             self.open_engine(id, 0, local);
         }
-        self.warm_up_ai(&settings, &route, mode);
+        if mode != Mode::Meeting {
+            self.warm_up_ai(&settings, &route, mode);
+        }
         let mut dictation = Dictation::new(mode, route, tap, Stage::Recording);
         dictation.hands_free = from_bar;
         dictation.armed = from_bar;
@@ -634,7 +709,9 @@ impl Controller {
         self.current = Some(id);
         if from_bar {
             self.cue(Cue::Start);
-            self.with_hotkeys(|h| h.begin_hands_free());
+            if mode != Mode::Meeting {
+                self.with_hotkeys(|h| h.begin_hands_free());
+            }
         } else {
             self.session.send_after(ARMING, Command::Armed { id });
         }
@@ -650,7 +727,7 @@ impl Controller {
         }
     }
 
-    fn open_mic(&self, id: u64, tap: &SharedTap, device: Option<String>) {
+    fn open_mic(&self, id: u64, tap: &SharedTap, device: Option<String>, loopback: bool) {
         let sink = Sink {
             id,
             tap: tap.clone(),
@@ -660,16 +737,23 @@ impl Controller {
         };
         let session = self.session.clone();
         async_runtime::spawn_blocking(move || {
-            let result = match Capture::start(device.as_deref(), Box::new(sink.clone())) {
+            let start_capture = |dev: Option<&str>, s: Sink| {
+                if loopback {
+                    Capture::start_meeting(dev, Box::new(s))
+                } else {
+                    Capture::start(dev, Box::new(s))
+                }
+            };
+            let result = match start_capture(device.as_deref(), sink.clone()) {
                 Ok(capture) => Ok(capture),
                 Err(e) if device.is_some() => {
                     tracing::warn!("the chosen microphone failed ({e:#}); trying the default one");
-                    Capture::start(None, Box::new(sink)).map_err(|e| format!("{e:#}"))
+                    start_capture(None, sink).map_err(|e| format!("{e:#}"))
                 }
                 Err(e) => Err(format!("{e:#}")),
             };
             if let Ok(capture) = &result {
-                tracing::debug!(id, device = %capture.info.device_name, rate = capture.info.sample_rate, "microphone open");
+                tracing::debug!(id, device = %capture.info.device_name, rate = capture.info.sample_rate, loopback, "microphone open");
             }
             session.send(Command::CaptureStarted { id, result });
         });
@@ -904,11 +988,13 @@ impl Controller {
         let Some(d) = self.dictations.get_mut(&id) else {
             return;
         };
-        let (duration, muted, engine_ready) = {
+        let is_meeting = d.mode == Mode::Meeting;
+        let (duration, muted, lb_muted, engine_ready) = {
             let tap = lock(&d.tap);
             (
                 tap.recording.duration_ms(),
                 tap.recording.sounds_muted(),
+                tap.loopback.sounds_muted(),
                 !matches!(tap.engine, Engine::Opening),
             )
         };
@@ -916,7 +1002,7 @@ impl Controller {
             self.dictations.remove(&id);
             return;
         }
-        if muted {
+        if muted && (!is_meeting || lb_muted) {
             self.dictations.remove(&id);
             let toast = if audio::mic_access().blocked() {
                 #[cfg(target_os = "macos")]
@@ -1000,6 +1086,11 @@ impl Controller {
         let Some(d) = self.dictations.get_mut(&id) else {
             return;
         };
+        if d.mode == Mode::Meeting {
+            d.mic_result = Some(result);
+            self.transcribe_meeting_loopback(id);
+            return;
+        }
         let handoff = match d.fell_back || result.text.trim().is_empty() {
             true => None,
             false => d.route.handoff(result.language.as_deref()),
@@ -1010,6 +1101,156 @@ impl Controller {
         }
         let heard = Heard::local(&result, &d.route);
         self.got_text(id, heard);
+    }
+
+    /// Transcribes the system loopback track for a meeting session so "You"
+    /// (mic) and "Others" (system audio) can be merged into one transcript.
+    fn transcribe_meeting_loopback(&mut self, id: u64) {
+        let Some(d) = self.dictations.get(&id) else {
+            return;
+        };
+        let (lb_samples, lb_ms, lb_muted) = {
+            let tap = lock(&d.tap);
+            (
+                tap.loopback.samples().to_vec(),
+                tap.loopback.duration_ms(),
+                tap.loopback.sounds_muted(),
+            )
+        };
+        if lb_muted || lb_ms < MIN_AUDIO_MS {
+            return self.finish_meeting(id, None);
+        }
+        let Some(local) = d.route.local.clone() else {
+            return self.finish_meeting(id, None);
+        };
+        let engine = self.state.engine.clone();
+        let tx = self.session.clone();
+        let mut params = local.open;
+        if params.prompt.is_none() {
+            params.prompt = self.state.rules().vocabulary.prompt();
+        }
+        let timeout = supervisor::finish_timeout(lb_ms);
+        async_runtime::spawn(async move {
+            let result = async {
+                engine.load(local.model, local.use_gpu).await?;
+                let session = engine.open(params).await?;
+                for chunk in lb_samples.chunks(FEED_CHUNK * 10) {
+                    let _ = session.feed(chunk);
+                }
+                session.finish(timeout).await
+            }
+            .await;
+            tx.send(Command::MeetingLoopbackTranscribed { id, result });
+        });
+    }
+
+    fn meeting_loopback_transcribed(
+        &mut self,
+        id: u64,
+        result: Result<TranscribeResult, EngineError>,
+    ) {
+        let loopback = match result {
+            Ok(r) => {
+                tracing::info!(
+                    id,
+                    model = %r.model,
+                    audio_ms = r.audio_ms,
+                    speech_ms = r.speech_ms,
+                    infer_ms = r.infer_ms,
+                    "meeting loopback transcribed"
+                );
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!(id, "couldn't transcribe meeting loopback audio: {e}");
+                None
+            }
+        };
+        self.finish_meeting(id, loopback);
+    }
+
+    fn finish_meeting(&mut self, id: u64, loopback: Option<TranscribeResult>) {
+        let rules = self.state.rules();
+        let Some(d) = self.dictations.get_mut(&id) else {
+            return;
+        };
+        let Some(mic) = d.mic_result.take() else {
+            return;
+        };
+        let duration_ms = lock(&d.tap)
+            .recording
+            .duration_ms()
+            .min(u64::from(u32::MAX)) as u32;
+        let now = chrono::Local::now();
+        let title = format!("Meeting Transcript — {}", now.format("%Y-%m-%d %H:%M"));
+        let filename = format!("meeting-{}.txt", now.format("%Y-%m-%d_%H-%M-%S"));
+        let body = merge_meeting_transcript(&mic, loopback.as_ref(), &rules.vocabulary);
+        if body.trim().is_empty() {
+            return self.nothing_heard(id, true);
+        }
+        let full_text = format!("{title}\n\n{body}\n");
+        let mut heard = Heard::local(&mic, &d.route);
+        heard.raw = full_text.clone();
+        d.heard = Some(heard);
+        d.text = full_text.clone();
+        d.stage = Stage::Inserting;
+
+        let dir = crate::paths::meetings_dir();
+        let path = dir.join(filename);
+        let tx = self.session.clone();
+        async_runtime::spawn_blocking(move || {
+            let err = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, full_text.as_bytes()))
+                .err()
+                .map(|e| e.to_string());
+            tx.send(Command::MeetingSaved {
+                id,
+                path: path.to_string_lossy().into_owned(),
+                text: full_text,
+                duration_ms,
+                error: err,
+            });
+        });
+    }
+
+    fn meeting_saved(
+        &mut self,
+        id: u64,
+        path: String,
+        text: String,
+        duration_ms: u32,
+        error: Option<String>,
+    ) {
+        if let Some(err) = error {
+            tracing::warn!(id, path = %path, "couldn't save meeting transcript: {err}");
+            return self.fail(
+                id,
+                Failure {
+                    title: "Couldn't save meeting transcript",
+                    message: err,
+                    account: false,
+                    local: false,
+                },
+            );
+        }
+        tracing::info!(id, path = %path, "meeting transcript saved");
+        self.last_text = Some(text.clone());
+        self.record(id, None, Delivery::Saved);
+        self.state.ui.meeting_saved(&MeetingTranscript {
+            path: path.clone(),
+            text,
+            created_at: history::now_ms(),
+            duration_ms,
+        });
+        if let Some(d) = self.dictations.get_mut(&id) {
+            d.stage = Stage::Done(Outcome::Copied(CopyReason::NotAccepted));
+            self.session.send_after(DONE, Command::DoneShown { id });
+        }
+        self.toast(
+            Toast::new(Tone::Success, "Meeting transcript saved")
+                .detail(path)
+                .timeout(6_000),
+        );
     }
 
     /// Sends the whole recording to Sarvam, or to the user's own service.
@@ -2215,6 +2456,109 @@ fn add_cloud(cloud: &mut Option<String>, name: &str) {
             names.push_str(name);
         }
         None => *cloud = Some(name.to_owned()),
+    }
+}
+
+/// Merges mic ("You") and system loopback ("Others") segments chronologically,
+/// applying dictionary and basic cleanup to each utterance.
+fn merge_meeting_transcript(
+    mic: &TranscribeResult,
+    loopback: Option<&TranscribeResult>,
+    vocabulary: &pipeline::Vocabulary,
+) -> String {
+    let mut lines: Vec<(u64, &'static str, String)> = Vec::new();
+    let options = pipeline::Options {
+        polish: PolishLevel::Basic,
+        tone: pipeline::Tone::Neutral,
+        press_enter: false,
+        trailing_space: false,
+    };
+
+    let mut collect = |res: &TranscribeResult, speaker: &'static str| {
+        if res.segments.is_empty() {
+            let cleaned = pipeline::process(&res.text, vocabulary, &options).text;
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                lines.push((0, speaker, trimmed.to_owned()));
+            }
+            return;
+        }
+        for seg in &res.segments {
+            let cleaned = pipeline::process(&seg.text, vocabulary, &options).text;
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                lines.push((seg.start_ms, speaker, trimmed.to_owned()));
+            }
+        }
+    };
+
+    collect(mic, "You");
+    if let Some(lb) = loopback {
+        collect(lb, "Others");
+    }
+    lines.sort_by_key(|(start_ms, _, _)| *start_ms);
+
+    lines
+        .into_iter()
+        .map(|(ms, speaker, text)| {
+            let total_secs = ms / 1000;
+            let mins = total_secs / 60;
+            let secs = total_secs % 60;
+            format!("[{mins:02}:{secs:02}] {speaker}: {text}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::*;
+    use joona_protocol::{Device, Segment};
+
+    fn tr(text: &str, segments: Vec<Segment>) -> TranscribeResult {
+        TranscribeResult {
+            text: text.into(),
+            language: Some("en".into()),
+            language_probability: None,
+            segments,
+            audio_ms: 5000,
+            speech_ms: 4000,
+            infer_ms: 100,
+            model: "whisper-small".into(),
+            device: Device::Cpu,
+        }
+    }
+
+    #[test]
+    fn merges_mic_and_loopback_chronologically() {
+        let mic = tr(
+            "",
+            vec![
+                Segment {
+                    start_ms: 1000,
+                    end_ms: 3000,
+                    text: "hello everyone".into(),
+                },
+                Segment {
+                    start_ms: 65000,
+                    end_ms: 68000,
+                    text: "sounds good".into(),
+                },
+            ],
+        );
+        let lb = tr(
+            "",
+            vec![Segment {
+                start_ms: 4000,
+                end_ms: 7000,
+                text: "hi there".into(),
+            }],
+        );
+        let out = merge_meeting_transcript(&mic, Some(&lb), &pipeline::Vocabulary::default());
+        assert_eq!(
+            out,
+            "[00:01] You: Hello everyone.\n[00:04] Others: Hi there.\n[01:05] You: Sounds good."
+        );
     }
 }
 

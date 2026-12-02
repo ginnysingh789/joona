@@ -34,8 +34,8 @@ pub const GPU_BACKEND: Option<Device> = if cfg!(feature = "cuda") {
     None
 };
 
-/// Audio beyond this is dropped. The app stops dictation at 20 minutes.
-const MAX_SESSION_SAMPLES: usize = 25 * 60 * SAMPLE_RATE as usize;
+/// Audio beyond this is dropped. Dictations stop at 20 minutes; meetings can run longer.
+const MAX_SESSION_SAMPLES: usize = 4 * 60 * 60 * SAMPLE_RATE as usize;
 const DEFAULT_BEAM: i32 = 3;
 
 /// The loaded model can't do what was asked.

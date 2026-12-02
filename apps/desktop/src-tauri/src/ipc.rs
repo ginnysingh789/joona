@@ -22,7 +22,7 @@ use crate::pipeline::style::{AppRule, Category, CategoryStyle, Tone};
 use crate::providers::llm::{self, KeyNeed, Llm};
 use crate::providers::{self, ProviderError, SARVAM, stt};
 use crate::router::{RoutePreview, Translators};
-use crate::session::{BarState, Command, Toast, ToastAction, Ui};
+use crate::session::{BarState, Command, MeetingTranscript, Toast, ToastAction, Ui};
 use crate::settings::{PolishLevel, Settings, Theme};
 use crate::sounds::{self, Cue};
 use crate::state::AppState;
@@ -205,6 +205,10 @@ pub fn specta() -> tauri_specta::Builder<tauri::Wry> {
             bar_stop,
             bar_cancel,
             bar_snooze,
+            meeting_start,
+            meeting_stop,
+            open_meetings_folder,
+            open_meeting_file,
             toast_action,
             open_hub,
             set_language,
@@ -279,6 +283,7 @@ pub fn specta() -> tauri_specta::Builder<tauri::Wry> {
             ModelDownload,
             ModelsChanged,
             HistoryAdded,
+            MeetingTranscriptReady,
             HistoryChanged,
             MicTestLevel,
             ShortcutRecording,
@@ -317,6 +322,38 @@ fn bar_start(state: State<'_, Arc<AppState>>) {
 #[specta::specta]
 fn bar_stop(state: State<'_, Arc<AppState>>) {
     state.session.send(Command::Stop);
+}
+
+#[tauri::command]
+#[specta::specta]
+fn meeting_start(state: State<'_, Arc<AppState>>) {
+    state.session.send(Command::StartMeeting);
+}
+
+#[tauri::command]
+#[specta::specta]
+fn meeting_stop(state: State<'_, Arc<AppState>>) {
+    state.session.send(Command::StopMeeting);
+}
+
+#[tauri::command]
+#[specta::specta]
+fn open_meetings_folder(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = paths::meetings_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+fn open_meeting_file(path: String, app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_path(path, None::<&str>)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1570,6 +1607,10 @@ impl Ui for TauriUi {
 
     fn history(&self, entry: &Entry) {
         let _ = HistoryAdded(entry.clone()).emit_to(&self.app, "hub");
+    }
+
+    fn meeting_saved(&self, meeting: &MeetingTranscript) {
+        let _ = MeetingTranscriptReady(meeting.clone()).emit(&self.app);
     }
 }
 

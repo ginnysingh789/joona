@@ -124,6 +124,15 @@ impl Toast {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingTranscript {
+    pub path: String,
+    pub text: String,
+    pub created_at: i64,
+    pub duration_ms: u32,
+}
+
 /// The parts of the app a session drives. The Tauri app implements it; tests
 /// can record calls instead.
 pub trait Ui: Send + Sync + 'static {
@@ -139,4 +148,6 @@ pub trait Ui: Send + Sync + 'static {
     fn open_mic_privacy(&self);
     /// A dictation was added to the history.
     fn history(&self, entry: &Entry);
+    /// A meeting transcript file was saved.
+    fn meeting_saved(&self, _meeting: &MeetingTranscript) {}
 }

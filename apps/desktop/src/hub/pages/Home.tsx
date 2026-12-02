@@ -1,4 +1,5 @@
-import { Download, Flame, Gauge, Pause, Type } from "lucide-react";
+import { Copy, Download, FileText, Flame, FolderOpen, Gauge, Mic, Pause, Square, Type } from "lucide-react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Keys } from "@/components/ui/kbd";
@@ -33,6 +34,7 @@ export function Home() {
         }
       />
       <StatStrip stats={stats} />
+      <MeetingCard />
       <Callout />
       <HistoryList />
     </>
@@ -61,6 +63,114 @@ function StatStrip({ stats }: { stats: HomeStats | null }) {
         </Card>
       ))}
     </div>
+  );
+}
+
+/** Manual start/stop control for background meeting transcription. */
+function MeetingCard() {
+  const barState = useHub((s) => s.barState);
+  const lastMeeting = useHub((s) => s.lastMeeting);
+  const overview = useModels((s) => s.overview);
+  const hasModel = overview?.models.some((m) => m.installed) ?? false;
+
+  const recording = barState.state === "listening" && barState.mode === "meeting";
+  const busy = barState.state !== "resting" && !recording;
+  const processing = barState.state === "processing";
+
+  const [elapsedSec, setElapsedSec] = useState(0);
+  useEffect(() => {
+    if (!recording) {
+      setElapsedSec(0);
+      return;
+    }
+    const baseMs = barState.elapsedMs;
+    const started = Date.now();
+    const tick = () => setElapsedSec(Math.floor((baseMs + (Date.now() - started)) / 1000));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [recording, barState.state === "listening" ? barState.elapsedMs : 0]);
+
+  const mins = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+  const secs = String(elapsedSec % 60).padStart(2, "0");
+
+  return (
+    <Card className="mt-4 px-5 py-4">
+      <div className="flex items-center gap-4">
+        <span
+          className={
+            recording
+              ? "grid size-9 shrink-0 place-items-center rounded-full bg-danger/15 text-danger"
+              : "grid size-9 shrink-0 place-items-center rounded-full bg-accent-soft text-accent-ink"
+          }
+        >
+          <Mic className="size-[17px]" strokeWidth={2} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="text-[13.5px] font-medium text-ink">
+            {recording ? `Recording meeting (${mins}:${secs})` : processing ? "Transcribing meeting…" : "Meeting transcript"}
+          </p>
+          <p className="text-[12.5px] text-ink-soft">
+            {recording
+              ? "Capturing your mic and system audio in the background. Click Stop when the meeting ends."
+              : "Start before a call to capture your mic and system audio, then save a speaker-labeled .txt file."}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            variant="ghost"
+            onClick={() => void commands.openMeetingsFolder().catch((e) => toast.error(String(e)))}
+          >
+            <FolderOpen className="size-4" />
+            Folder
+          </Button>
+          {recording ? (
+            <Button
+              variant="primary"
+              onClick={() => void commands.meetingStop().catch((e) => toast.error(String(e)))}
+            >
+              <Square className="size-3.5 fill-current" />
+              Stop &amp; Transcribe
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              disabled={!hasModel || busy}
+              onClick={() => void commands.meetingStart().catch((e) => toast.error(String(e)))}
+            >
+              Start Meeting
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {lastMeeting && (
+        <div className="mt-3 flex items-center gap-3 border-t border-line pt-3">
+          <FileText className="size-4 shrink-0 text-ink-soft" />
+          <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft" title={lastMeeting.path}>
+            Saved: {lastMeeting.path}
+          </span>
+          <Button
+            variant="ghost"
+            onClick={() =>
+              void navigator.clipboard
+                .writeText(lastMeeting.text)
+                .then(() => toast.success("Copied transcript"))
+                .catch((e) => toast.error(String(e)))
+            }
+          >
+            <Copy className="size-3.5" />
+            Copy
+          </Button>
+          <Button
+            variant="ghost"
+            onClick={() => void commands.openMeetingFile(lastMeeting.path).catch((e) => toast.error(String(e)))}
+          >
+            Open file
+          </Button>
+        </div>
+      )}
+    </Card>
   );
 }
 

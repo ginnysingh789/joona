@@ -1,5 +1,5 @@
 import { motion } from "motion/react";
-import { Check, EyeOff, Languages, LayoutGrid, LogOut, Pause, Settings2 } from "lucide-react";
+import { Check, EyeOff, Languages, LayoutGrid, LogOut, Mic, Pause, Settings2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { commands } from "@/lib/bindings";
 import { cn } from "@/lib/utils";
@@ -56,6 +56,9 @@ export function BarMenu() {
           </Item>
           <Item icon={<Pause />} onClick={() => void bar.setPaused(!config.paused).then(close)}>
             {config.paused ? "Resume Joona" : "Pause Joona"}
+          </Item>
+          <Item icon={<Mic />} onClick={() => void bar.startMeeting().then(close)}>
+            Start meeting
           </Item>
           <Item icon={<LayoutGrid />} onClick={() => void bar.openHub().then(close)}>
             Open Joona

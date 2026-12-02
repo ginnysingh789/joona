@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import type { AppInfo_Serialize as AppInfo, Settings_Serialize as Settings } from "@/lib/bindings";
+import type {
+  AppInfo_Serialize as AppInfo,
+  BarState_Serialize as BarState,
+  MeetingTranscript,
+  Settings_Serialize as Settings,
+} from "@/lib/bindings";
 
 export type { AppInfo, Settings };
 
@@ -24,6 +29,8 @@ interface HubStore {
   section: Section;
   settings: Settings | null;
   info: AppInfo | null;
+  barState: BarState;
+  lastMeeting: MeetingTranscript | null;
   /** Saves still on their way to Rust. Settings events are ignored meanwhile. */
   saving: number;
   /** `models`, `settings`, or `settings/privacy`. Unknown pages are ignored. */
@@ -35,6 +42,8 @@ export const useHub = create<HubStore>((set) => ({
   section: "general",
   settings: null,
   info: null,
+  barState: { state: "resting" },
+  lastMeeting: null,
   saving: 0,
   navigate: (to) => {
     const [page, section] = to.split("/");

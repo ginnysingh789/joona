@@ -20,6 +20,8 @@ use super::resample::{StreamResampler, TARGET_RATE, downmix_into};
 /// Receives 16 kHz mono audio and levels from the capture thread.
 pub trait AudioSink: Send + 'static {
     fn on_audio(&mut self, samples: &[f32]);
+    /// System loopback audio (16 kHz mono), aligned to the same timeline as `on_audio`.
+    fn on_loopback(&mut self, _samples: &[f32]) {}
     fn on_level(&mut self, level: f32);
     fn on_error(&mut self, message: String);
 }
@@ -78,6 +80,22 @@ impl Capture {
     /// Opens the microphone (`device_id` from [`list_input_devices`], or the
     /// system default) and starts delivering audio to `sink`.
     pub fn start(device_id: Option<&str>, sink: Box<dyn AudioSink>) -> anyhow::Result<Capture> {
+        Self::start_inner(device_id, false, sink)
+    }
+
+    /// Opens the microphone and (on Windows) system audio loopback for meeting recording.
+    pub fn start_meeting(
+        device_id: Option<&str>,
+        sink: Box<dyn AudioSink>,
+    ) -> anyhow::Result<Capture> {
+        Self::start_inner(device_id, true, sink)
+    }
+
+    fn start_inner(
+        device_id: Option<&str>,
+        loopback: bool,
+        sink: Box<dyn AudioSink>,
+    ) -> anyhow::Result<Capture> {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<CaptureInfo>>();
         let device_id = device_id.map(str::to_owned);
@@ -99,9 +117,20 @@ impl Capture {
                         ready_tx.send(Err(anyhow::anyhow!("could not start the microphone: {e}")));
                     return;
                 }
+                let lb = if loopback {
+                    open_loopback()
+                } else {
+                    None
+                };
                 let rate = info.sample_rate;
                 let _ = ready_tx.send(Ok(info));
-                pump(rx, rate, sink);
+                match lb {
+                    Some((lb_stream, lb_rate, lb_rx)) => {
+                        pump_meeting(rx, rate, lb_rx, lb_rate, sink);
+                        drop(lb_stream);
+                    }
+                    None => pump(rx, rate, sink),
+                }
                 drop(stream);
             })?;
 
@@ -170,6 +199,146 @@ fn pump(rx: mpsc::Receiver<Msg>, rate: u32, mut sink: Box<dyn AudioSink>) {
                 resampler.finish(&mut out);
                 if !out.is_empty() {
                     sink.on_audio(&out);
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn open_loopback() -> Option<(cpal::Stream, u32, mpsc::Receiver<Msg>)> {
+    #[cfg(windows)]
+    {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            tracing::warn!("no default output device for meeting loopback capture");
+            return None;
+        };
+        let supported = match device.default_output_config() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("could not read output audio config for loopback: {e}");
+                return None;
+            }
+        };
+        let format = supported.sample_format();
+        let config = supported.config();
+        let rate = config.sample_rate;
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let stream = match format {
+            SampleFormat::F32 => build::<f32>(&device, config, tx),
+            SampleFormat::I16 => build::<i16>(&device, config, tx),
+            SampleFormat::I32 => build::<i32>(&device, config, tx),
+            SampleFormat::U16 => build::<u16>(&device, config, tx),
+            SampleFormat::U8 => build::<u8>(&device, config, tx),
+            SampleFormat::I8 => build::<i8>(&device, config, tx),
+            SampleFormat::F64 => build::<f64>(&device, config, tx),
+            other => {
+                tracing::warn!("unsupported loopback sample format {other:?}");
+                return None;
+            }
+        };
+        match stream {
+            Ok(s) => {
+                if let Err(e) = s.play() {
+                    tracing::warn!("could not start loopback stream: {e}");
+                    return None;
+                }
+                tracing::info!(rate, channels = config.channels, "meeting loopback capture active");
+                Some((s, rate, rx))
+            }
+            Err(e) => {
+                tracing::warn!("could not open loopback stream: {e:#}");
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn pump_meeting(
+    rx: mpsc::Receiver<Msg>,
+    mic_rate: u32,
+    lb_rx: mpsc::Receiver<Msg>,
+    lb_rate: u32,
+    mut sink: Box<dyn AudioSink>,
+) {
+    let mut mic_resampler = match StreamResampler::new(mic_rate) {
+        Ok(r) => r,
+        Err(e) => {
+            sink.on_error(format!("unsupported sample rate {mic_rate}: {e}"));
+            return;
+        }
+    };
+    let mut lb_resampler = StreamResampler::new(lb_rate).ok();
+    let mut meter = LevelMeter::new((TARGET_RATE / 30) as usize);
+    let mut out = Vec::with_capacity(4096);
+    let mut lb_out = Vec::with_capacity(4096);
+    let mut lb_queue = std::collections::VecDeque::<f32>::with_capacity(8192);
+    let mut lb_chunk = Vec::with_capacity(4096);
+
+    let drain_loopback =
+        |lb_rx: &mpsc::Receiver<Msg>,
+         lb_resampler: &mut Option<StreamResampler>,
+         lb_out: &mut Vec<f32>,
+         lb_queue: &mut std::collections::VecDeque<f32>| {
+            while let Ok(msg) = lb_rx.try_recv() {
+                if let Msg::Audio(mono) = msg
+                    && let Some(r) = lb_resampler.as_mut()
+                {
+                    lb_out.clear();
+                    r.push(&mono, lb_out);
+                    lb_queue.extend(lb_out.iter().copied());
+                }
+            }
+        };
+
+    let emit_aligned_loopback =
+        |count: usize, lb_queue: &mut std::collections::VecDeque<f32>, lb_chunk: &mut Vec<f32>, sink: &mut Box<dyn AudioSink>| {
+            if count == 0 {
+                return;
+            }
+            lb_chunk.clear();
+            let avail = lb_queue.len().min(count);
+            lb_chunk.extend(lb_queue.drain(..avail));
+            if avail < count {
+                lb_chunk.resize(count, 0.0);
+            }
+            sink.on_loopback(lb_chunk);
+        };
+
+    loop {
+        match rx.recv() {
+            Ok(Msg::Audio(mono)) => {
+                drain_loopback(&lb_rx, &mut lb_resampler, &mut lb_out, &mut lb_queue);
+                out.clear();
+                mic_resampler.push(&mono, &mut out);
+                if !out.is_empty() {
+                    meter.push(&out, |l| sink.on_level(l));
+                    sink.on_audio(&out);
+                    emit_aligned_loopback(out.len(), &mut lb_queue, &mut lb_chunk, &mut sink);
+                }
+            }
+            Ok(Msg::Error(e)) => {
+                sink.on_error(e);
+                return;
+            }
+            Ok(Msg::Stop) | Err(_) => {
+                while let Ok(Msg::Audio(mono)) = rx.try_recv() {
+                    drain_loopback(&lb_rx, &mut lb_resampler, &mut lb_out, &mut lb_queue);
+                    out.clear();
+                    mic_resampler.push(&mono, &mut out);
+                    sink.on_audio(&out);
+                    emit_aligned_loopback(out.len(), &mut lb_queue, &mut lb_chunk, &mut sink);
+                }
+                out.clear();
+                mic_resampler.finish(&mut out);
+                if !out.is_empty() {
+                    sink.on_audio(&out);
+                    emit_aligned_loopback(out.len(), &mut lb_queue, &mut lb_chunk, &mut sink);
                 }
                 return;
             }
